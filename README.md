@@ -2,7 +2,7 @@
 
 AI document-processing service: upload documents, extract structured data, ask questions with citations.
 
-**Status:** Phase 2 (RAG core). PDFs are read, indexed and queried with local Hugging Face models.
+**Status:** Phase 3 (quality checks in CI). PDFs are read, indexed and queried with local Hugging Face models.
 
 ## Run
 
@@ -37,4 +37,17 @@ Documents uploaded in Phase 1 were not indexed; upload them again.
 ```bash
 pip install -r requirements-dev.txt
 pytest
+```
+
+## Evaluation
+
+GitHub Actions runs the tests, then runs the real pipeline on made-up invoices and resumes (`evals/dataset.py`).
+The build fails if document type, field, answer or citation accuracy drops below the minimum.
+DeepEval faithfulness is reported but does not fail the build, because a small local judge is noisy.
+
+To run it on your machine, first add `ports: ["127.0.0.1:11434:11434"]` under `ollama` in `docker-compose.override.yml` and restart the app:
+
+```bash
+pip install -r requirements-eval.txt
+python -m evals.run_eval
 ```
