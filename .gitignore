@@ -1,0 +1,9 @@
+.env
+__pycache__/
+.pytest_cache/
+data/
+.venv/
+*.db
+venv/
+
+docker-compose.override.yml

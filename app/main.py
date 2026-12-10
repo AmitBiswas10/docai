@@ -1,0 +1,118 @@
+import uuid
+from contextlib import asynccontextmanager
+
+import httpx
+import redis
+from fastapi import FastAPI, HTTPException, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+
+from app import storage
+from app.config import settings
+from app.db import Document, Extraction, SessionLocal, engine, init_db
+from app.rag import answer
+from app.worker import process_document
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="DocAI", lifespan=lifespan)
+
+
+def _serialize(doc: Document) -> dict:
+    return {
+        "id": doc.id,
+        "filename": doc.filename,
+        "status": doc.status,
+        "size_bytes": doc.size_bytes,
+        "error": doc.error,
+        "created_at": doc.created_at.isoformat(),
+    }
+
+
+@app.get("/health")
+def health() -> dict:
+    def check(fn) -> bool:
+        try:
+            fn()
+            return True
+        except Exception:
+            return False
+
+    def postgres():
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+
+    return {
+        "database": check(postgres),
+        "redis": check(lambda: redis.from_url(settings.redis_url, socket_timeout=2).ping()),
+        "qdrant": check(
+            lambda: httpx.get(f"{settings.qdrant_url}/healthz", timeout=2).raise_for_status()
+        ),
+        "ollama": check(
+            lambda: httpx.get(
+                f"{settings.ollama_url}/api/version", timeout=2, trust_env=False
+            ).raise_for_status()
+        ),
+    }
+
+
+@app.post("/documents", status_code=202)
+def upload(file: UploadFile) -> dict:
+    limit = settings.max_upload_mb * 1024 * 1024
+    data = file.file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(413, f"File is larger than {settings.max_upload_mb} MB")
+    if not data.startswith(b"%PDF-"):
+        raise HTTPException(415, "Only PDF files are supported")
+
+    doc = Document(id=uuid.uuid4().hex, filename=(file.filename or "upload.pdf")[:255])
+    storage.save(doc.id, data)
+    with SessionLocal.begin() as session:
+        session.add(doc)
+
+    try:
+        process_document.delay(doc.id)
+    except Exception as exc:
+        with SessionLocal.begin() as session:
+            stored = session.get(Document, doc.id)
+            stored.status, stored.error = "failed", "Could not queue the job"
+        raise HTTPException(503, "Queue is unavailable") from exc
+
+    return _serialize(doc)
+
+
+@app.get("/documents/{doc_id}")
+def get_document(doc_id: str) -> dict:
+    with SessionLocal() as session:
+        doc = session.get(Document, doc_id)
+        if doc is None:
+            raise HTTPException(404, "Document not found")
+        extraction = session.get(Extraction, doc_id)
+        return _serialize(doc) | {
+            "page_count": extraction.page_count if extraction else None,
+            "doc_type": extraction.doc_type if extraction else None,
+            "fields": extraction.fields if extraction else None,
+        }
+
+
+class Question(BaseModel):
+    question: str = Field(min_length=3, max_length=500)
+    document_id: str | None = None  # leave out to search every document
+
+
+@app.post("/ask")
+def ask(body: Question) -> dict:
+    doc_id = body.document_id
+    if doc_id in ("", "string"):  # Swagger UI's placeholder value
+        doc_id = None
+    try:
+        return answer.ask(body.question, doc_id)
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f"The language model is unavailable: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(502, "The model returned an unreadable reply. Try again") from exc
