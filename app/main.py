@@ -1,9 +1,11 @@
+import secrets
 import uuid
 from contextlib import asynccontextmanager
 
 import httpx
 import redis
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, HTTPException, UploadFile
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -21,6 +23,18 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="DocAI", lifespan=lifespan)
+
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def require_key(key: str | None = Depends(api_key_header)) -> None:
+    if settings.api_key and not secrets.compare_digest(
+        (key or "").encode(), settings.api_key.encode()
+    ):
+        raise HTTPException(401, "Missing or wrong API key")
+
+
+protected = [Depends(require_key)]
 
 
 def _serialize(doc: Document) -> dict:
@@ -47,9 +61,23 @@ def health() -> dict:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
 
+    def redis_ping():
+        redis.from_url(settings.redis_url, socket_timeout=2).ping()
+
+    def sqs_ping():
+        import boto3
+
+        boto3.client("sqs", region_name=settings.aws_region).get_queue_attributes(
+            QueueUrl=settings.sqs_queue_url, AttributeNames=["QueueArn"]
+        )
+
+    queue_name, queue_check = (
+        ("sqs", sqs_ping) if settings.sqs_queue_url else ("redis", redis_ping)
+    )
+
     return {
         "database": check(postgres),
-        "redis": check(lambda: redis.from_url(settings.redis_url, socket_timeout=2).ping()),
+        queue_name: check(queue_check),
         "qdrant": check(
             lambda: httpx.get(f"{settings.qdrant_url}/healthz", timeout=2).raise_for_status()
         ),
@@ -61,7 +89,7 @@ def health() -> dict:
     }
 
 
-@app.post("/documents", status_code=202)
+@app.post("/documents", status_code=202, dependencies=protected)
 def upload(file: UploadFile) -> dict:
     limit = settings.max_upload_mb * 1024 * 1024
     data = file.file.read(limit + 1)
@@ -86,7 +114,7 @@ def upload(file: UploadFile) -> dict:
     return _serialize(doc)
 
 
-@app.get("/documents/{doc_id}")
+@app.get("/documents/{doc_id}", dependencies=protected)
 def get_document(doc_id: str) -> dict:
     with SessionLocal() as session:
         doc = session.get(Document, doc_id)
@@ -105,7 +133,7 @@ class Question(BaseModel):
     document_id: str | None = None  # leave out to search every document
 
 
-@app.post("/ask")
+@app.post("/ask", dependencies=protected)
 def ask(body: Question) -> dict:
     doc_id = body.document_id
     if doc_id in ("", "string"):  # Swagger UI's placeholder value

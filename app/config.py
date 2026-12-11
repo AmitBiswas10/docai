@@ -8,6 +8,12 @@ class Settings(BaseSettings):
     upload_dir: str = "./data/uploads"
     max_upload_mb: int = 10
 
+    # Set on AWS only. Empty means: local disk, Redis and no API key.
+    api_key: str = ""
+    s3_bucket: str = ""
+    sqs_queue_url: str = ""
+    aws_region: str = "ap-south-1"
+
     ollama_url: str = "http://localhost:11434"
     llm_model: str = "hf.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M"
     embedding_model: str = "BAAI/bge-small-en-v1.5"

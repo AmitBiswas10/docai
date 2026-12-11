@@ -1,0 +1,30 @@
+#!/bin/bash
+# Runs once, as root, on first boot. Log: /var/log/cloud-init-output.log
+set -euxo pipefail
+
+dnf install -y docker git
+systemctl enable --now docker
+
+plugins=/usr/local/lib/docker/cli-plugins
+mkdir -p "$plugins"
+curl -fsSL -o "$plugins/docker-compose" \
+  https://github.com/docker/compose/releases/download/v2.32.4/docker-compose-linux-x86_64
+curl -fsSL -o "$plugins/docker-buildx" \
+  https://github.com/docker/buildx/releases/download/v0.19.3/buildx-v0.19.3.linux-amd64
+chmod +x "$plugins"/*
+
+git clone --depth 1 "${repo_url}" /opt/docai
+cd /opt/docai
+
+umask 077
+cat > .env <<ENV
+AWS_REGION=${region}
+S3_BUCKET=${bucket}
+SQS_QUEUE_URL=${queue_url}
+LOG_GROUP=${log_group}
+LLM_MODEL=${llm_model}
+API_KEY=${api_key}
+POSTGRES_PASSWORD=${db_password}
+ENV
+
+docker compose -f docker-compose.aws.yml up -d --build

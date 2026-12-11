@@ -1,0 +1,90 @@
+# Used on the EC2 server. Terraform's startup script writes the .env it reads.
+x-logging: &logging
+  driver: awslogs
+  options:
+    awslogs-region: ${AWS_REGION}
+    awslogs-group: ${LOG_GROUP}
+    tag: "{{.Name}}"
+
+x-app: &app
+  build: .
+  restart: unless-stopped
+  logging: *logging
+  environment:
+    DATABASE_URL: postgresql+psycopg://docai:${POSTGRES_PASSWORD}@postgres:5432/docai
+    QDRANT_URL: http://qdrant:6333
+    OLLAMA_URL: http://ollama:11434
+    LLM_MODEL: ${LLM_MODEL}
+    FASTEMBED_CACHE_PATH: /data/models
+    API_KEY: ${API_KEY}
+    AWS_REGION: ${AWS_REGION}
+    S3_BUCKET: ${S3_BUCKET}
+    SQS_QUEUE_URL: ${SQS_QUEUE_URL}
+  volumes:
+    - models:/data/models
+
+services:
+  api:
+    <<: *app
+    ports: ["8000:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      qdrant: { condition: service_started }
+      ollama: { condition: service_started }
+
+  worker:
+    <<: *app
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=1
+    depends_on:
+      api: { condition: service_started }
+      postgres: { condition: service_healthy }
+      ollama-pull: { condition: service_completed_successfully }
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      OLLAMA_NUM_PARALLEL: 1
+      OLLAMA_MAX_LOADED_MODELS: 1
+    volumes: [ollamadata:/root/.ollama]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      retries: 20
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    restart: on-failure
+    logging: *logging
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["ollama", "pull", "${LLM_MODEL}"]
+    depends_on:
+      ollama: { condition: service_healthy }
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_USER: docai
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: docai
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docai -d docai"]
+      interval: 5s
+      retries: 10
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    restart: unless-stopped
+    logging: *logging
+    volumes: [qdrantdata:/qdrant/storage]
+
+volumes:
+  pgdata:
+  qdrantdata:
+  models:
+  ollamadata:

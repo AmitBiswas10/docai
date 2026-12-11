@@ -17,6 +17,21 @@ celery_app.conf.update(
 )
 
 
+if settings.sqs_queue_url:
+    queue = settings.sqs_queue_url.rsplit("/", 1)[-1]
+    celery_app.conf.update(
+        broker_url="sqs://",  # credentials come from the server's IAM role
+        task_default_queue=queue,
+        broker_transport_options={
+            "region": settings.aws_region,
+            "predefined_queues": {queue: {"url": settings.sqs_queue_url}},
+            "visibility_timeout": 3600,
+            "wait_time_seconds": 20,
+        },
+        worker_enable_remote_control=False,  # it would need extra queues
+    )
+
+
 def _update(doc_id: str, **values) -> None:
     with SessionLocal.begin() as session:
         doc = session.get(Document, doc_id)
@@ -29,9 +44,9 @@ def _update(doc_id: str, **values) -> None:
 def _process(doc_id: str) -> int:
     with SessionLocal() as session:
         filename = session.get(Document, doc_id).filename
-    path = storage.path_for(doc_id)
-
-    pages = extract.extract_pages(path)
+    with storage.local_copy(doc_id) as path:
+        pages = extract.extract_pages(path)
+        size = path.stat().st_size
     chunks = chunk.chunk_pages(pages)
     vectors = embed.embed_texts([c["text"] for c in chunks])
     store.save_chunks(doc_id, filename, chunks, vectors)
@@ -41,7 +56,7 @@ def _process(doc_id: str) -> int:
         session.merge(
             Extraction(document_id=doc_id, page_count=len(pages), doc_type=doc_type, fields=values)
         )
-    return path.stat().st_size
+    return size
 
 
 @celery_app.task(bind=True, max_retries=3, default_retry_delay=20)
