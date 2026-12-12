@@ -12,6 +12,7 @@ from sqlalchemy import text
 from app import storage
 from app.config import settings
 from app.db import Document, Extraction, SessionLocal, engine, init_db
+from app import agent as agent_graph
 from app.rag import answer
 from app.worker import process_document
 
@@ -140,6 +141,18 @@ def ask(body: Question) -> dict:
         doc_id = None
     try:
         return answer.ask(body.question, doc_id)
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, f"The language model is unavailable: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(502, "The model returned an unreadable reply. Try again") from exc
+
+
+@app.post("/agent", dependencies=protected)
+def ask_agent(body: Question) -> dict:
+    """Like /ask, but an agent first decides whether to search, read fields or ask back."""
+    doc_id = None if body.document_id in (None, "", "string") else body.document_id
+    try:
+        return agent_graph.run(body.question, doc_id)
     except httpx.HTTPError as exc:
         raise HTTPException(503, f"The language model is unavailable: {exc}") from exc
     except ValueError as exc:

@@ -1,10 +1,12 @@
 import json
 
 import httpx
+from langsmith import traceable
 
 from app.config import settings
 
 
+@traceable(run_type="llm", name="ollama_chat")
 def chat_json(system: str, user: str, schema: dict) -> dict:
     """Ask the local model for a reply that matches a JSON schema."""
     response = httpx.post(

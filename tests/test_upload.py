@@ -20,6 +20,8 @@ celery_app.conf.task_always_eager = True  # run jobs inline, no Redis needed
 
 def fake_llm(system, user, schema):
     props = schema["properties"]
+    if "action" in props:
+        return {"action": "fields" if "fields" in user.lower() else "search", "reason": "test"}
     if "doc_type" in props:
         return {"doc_type": "invoice"}
     if "answer" in props:
@@ -84,3 +86,11 @@ def test_non_pdf_is_rejected(client):
 
 def test_unknown_document(client):
     assert client.get("/documents/nope").status_code == 404
+
+
+def test_agent_returns_saved_fields(client):
+    doc = _upload(client, make_pdf(INVOICE))
+    res = client.post("/agent", json={"question": "Show the extracted fields", "document_id": doc["id"]})
+    body = res.json()
+    assert body["action"] == "fields"
+    assert "INV-2041" in body["answer"]
